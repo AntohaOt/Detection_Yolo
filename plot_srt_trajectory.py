@@ -154,6 +154,7 @@ def build_leaflet_html(
     *,
     nadir_latlon: tuple[float, float] | None = None,
     ground_offset_en_m: tuple[float, float] = (0.0, 0.0),
+    map_style: str = "osm",
 ) -> str:
     """Leaflet: [[lat, lon], ...]. detection — цель (lon, lat, alt, label, t_video_sec).
     nadir_latlon — (lat, lon) точки под дроном; ground_offset_en_m — (восток, север) метры."""
@@ -164,6 +165,18 @@ def build_leaflet_html(
     t1s = format_time_hms(end[3])
     path_json = json.dumps(path_ll)
     title_json = json.dumps(title, ensure_ascii=False)
+    if map_style == "satellite":
+        tile_url = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+        tile_attr = (
+            "Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community"
+        )
+        tile_max_zoom = 19
+    else:
+        tile_url = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+        tile_attr = "&copy; OpenStreetMap"
+        tile_max_zoom = 19
+    tile_url_json = json.dumps(tile_url)
+    tile_attr_json = json.dumps(tile_attr, ensure_ascii=False)
 
     start_popup = json.dumps(
         f"Старт {t0s}<br>Высота GPS: {start[2]:.1f} м",
@@ -265,9 +278,9 @@ def build_leaflet_html(
     const path = {path_json};
     const title = {title_json};
     const map = L.map('map');
-    L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap'
+    L.tileLayer({tile_url_json}, {{
+      maxZoom: {tile_max_zoom},
+      attribution: {tile_attr_json}
     }}).addTo(map);
     L.polyline(path, {{ color: '#1e90ff', weight: 4, opacity: 0.9 }}).bindPopup(title).addTo(map);
     L.circleMarker(path[0], {{
@@ -285,6 +298,30 @@ def build_leaflet_html(
 OSM_TILE_UA = "DroneTrajectoryPlot/1.0 (educational project; respects OSM tile policy)"
 
 
+def _fetch_tile(z: int, x: int, y: int, map_style: str = "osm"):
+    from matplotlib import image as mpimg
+
+    if map_style == "satellite":
+        url = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+    else:
+        url = f"https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+    req = urllib.request.Request(url, headers={"User-Agent": OSM_TILE_UA})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read()
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+    time.sleep(0.12)
+    fmt = None
+    if "jpeg" in content_type or "jpg" in content_type:
+        fmt = "jpg"
+    elif "png" in content_type:
+        fmt = "png"
+    elif raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        fmt = "png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        fmt = "jpg"
+    return mpimg.imread(io.BytesIO(raw), format=fmt)
+
+
 def _latlon_to_global_px(lat: float, lon: float, zoom: int) -> tuple[float, float]:
     """Глобальные пиксели схемы OSM (y вниз), зум zoom, тайл 256 px."""
     lat = min(max(lat, -85.05112878), 85.05112878)
@@ -297,14 +334,7 @@ def _latlon_to_global_px(lat: float, lon: float, zoom: int) -> tuple[float, floa
 
 
 def _fetch_osm_tile(z: int, x: int, y: int):
-    from matplotlib import image as mpimg
-
-    url = f"https://tile.openstreetmap.org/{z}/{x}/{y}.png"
-    req = urllib.request.Request(url, headers={"User-Agent": OSM_TILE_UA})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read()
-    time.sleep(0.12)
-    return mpimg.imread(io.BytesIO(raw))
+    return _fetch_tile(z, x, y, map_style="osm")
 
 
 def save_trajectory_png(
@@ -316,6 +346,7 @@ def save_trajectory_png(
     max_tiles: int = 80,
     detection: tuple[float, float] | None = None,
     nadir_latlon: tuple[float, float] | None = None,
+    map_style: str = "osm",
 ) -> None:
     import numpy as np
     import matplotlib.pyplot as plt
@@ -386,7 +417,7 @@ def save_trajectory_png(
         row_tiles: list[np.ndarray] = []
         for tx in range(tx0, tx1 + 1):
             try:
-                img = _fetch_osm_tile(z, tx, ty)
+                img = _fetch_tile(z, tx, ty, map_style=map_style)
             except (urllib.error.URLError, OSError, ValueError) as e:
                 raise RuntimeError(f"Не удалось загрузить тайл z={z} x={tx} y={ty}: {e}") from e
             if img.dtype == np.float32 or img.dtype == np.float64:
@@ -479,7 +510,7 @@ def save_trajectory_png(
     ax.text(
         6,
         canvas.shape[0] - 8,
-        "© OpenStreetMap contributors",
+        "© OpenStreetMap contributors" if map_style == "osm" else "© Esri, Maxar, Earthstar Geographics",
         fontsize=7,
         color="white",
         va="bottom",
@@ -548,6 +579,13 @@ def main() -> None:
         default=None,
         help="Смещение цели на земле от надира (м): восток (+), север (+). Только с --simulate-detection-sec",
     )
+    ap.add_argument(
+        "--map-style",
+        type=str,
+        default="osm",
+        choices=["osm", "satellite"],
+        help="Подложка карты для HTML: osm или satellite",
+    )
     args = ap.parse_args()
     srt_path: Path = args.srt
     if not srt_path.is_file():
@@ -606,6 +644,7 @@ def main() -> None:
         detection,
         nadir_latlon=nadir_latlon if abs(off_e) > 0.01 or abs(off_n) > 0.01 else None,
         ground_offset_en_m=(off_e, off_n),
+        map_style=args.map_style,
     )
     args.out.write_text(html, encoding="utf-8")
     print(f"Точек в SRT: {len(raw)}, на карте: {len(pts)}")
@@ -624,6 +663,7 @@ def main() -> None:
                 title,
                 dpi=args.dpi,
                 detection=det_lonlat,
+                map_style=args.map_style,
                 nadir_latlon=nadir_latlon
                 if det_lonlat is not None
                 and nadir_latlon is not None

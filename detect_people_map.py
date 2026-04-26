@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 from plot_srt_trajectory import (
-    _fetch_osm_tile,
+    _fetch_tile,
     _latlon_to_global_px,
     haversine_m,
     interpolate_position_at_time,
@@ -28,11 +28,24 @@ def build_map_html(
     track_points: list[tuple[float, float, float, float]],
     detections: list[dict[str, float | int]],
     title: str,
+    map_style: str = "osm",
 ) -> str:
     path_ll = [[p[1], p[0]] for p in track_points]
     path_json = json.dumps(path_ll)
     det_json = json.dumps(detections, ensure_ascii=False)
     title_json = json.dumps(title, ensure_ascii=False)
+    if map_style == "satellite":
+        tile_url = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+        tile_attr = (
+            "Tiles &copy; Esri &mdash; Source: Esri, Maxar, Earthstar Geographics, and the GIS User Community"
+        )
+        tile_max_zoom = 19
+    else:
+        tile_url = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+        tile_attr = "&copy; OpenStreetMap"
+        tile_max_zoom = 19
+    tile_url_json = json.dumps(tile_url)
+    tile_attr_json = json.dumps(tile_attr, ensure_ascii=False)
     return f"""<!DOCTYPE html>
 <html lang="ru">
 <head>
@@ -54,9 +67,9 @@ def build_map_html(
     const detections = {det_json};
     const title = {title_json};
     const map = L.map('map');
-    L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
-      maxZoom: 19,
-      attribution: '&copy; OpenStreetMap'
+    L.tileLayer({tile_url_json}, {{
+      maxZoom: {tile_max_zoom},
+      attribution: {tile_attr_json}
     }}).addTo(map);
     L.polyline(path, {{ color: '#1e90ff', weight: 4, opacity: 0.9 }}).bindPopup(title).addTo(map);
     L.circleMarker(path[0], {{
@@ -90,6 +103,7 @@ def save_map_png(
     detections: list[dict[str, float | int | str]],
     out_png: Path,
     dpi: int = 160,
+    map_style: str = "osm",
 ) -> None:
     import matplotlib.pyplot as plt
     import numpy as np
@@ -122,7 +136,7 @@ def save_map_png(
     for ty in range(ty0, ty1 + 1):
         row_tiles: list[np.ndarray] = []
         for tx in range(tx0, tx1 + 1):
-            img = _fetch_osm_tile(z, tx, ty)
+            img = _fetch_tile(z, tx, ty, map_style=map_style)
             if img.dtype == np.float32 or img.dtype == np.float64:
                 img = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
             if img.ndim == 2:
@@ -157,7 +171,7 @@ def save_map_png(
     ax.text(
         6,
         canvas.shape[0] - 8,
-        "© OpenStreetMap contributors",
+        "© OpenStreetMap contributors" if map_style == "osm" else "© Esri, Maxar, Earthstar Geographics",
         fontsize=7,
         color="white",
         va="bottom",
@@ -351,6 +365,12 @@ def resolve_video_and_srt(video_arg: str, srt_arg: str | None) -> tuple[Path, Pa
 
 
 def main() -> None:
+    default_out_html = Path("map_output/detections_map.html")
+    default_out_video = Path("map_output/detections_annotated.mp4")
+    default_out_png = Path("map_output/detections_map.png")
+    default_shots_dir = Path("map_output/detection_screenshots")
+    default_norm_video = Path("map_output/normalized_1080p_10fps.mp4")
+
     ap = argparse.ArgumentParser(description="Детекция человека на видео + точки на карте по SRT")
     ap.add_argument(
         "--video",
@@ -371,7 +391,20 @@ def main() -> None:
         default="0",
         help="Устройство для YOLO: 0 (GPU), cpu, 0,1 ...",
     )
-    ap.add_argument("--out-html", type=Path, default=Path("map_output/detections_map.html"), help="Выходной HTML")
+    ap.add_argument("--out-html", type=Path, default=default_out_html, help="Выходной HTML")
+    ap.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Папка результата. Если не задана, создается map_output/<video>_<timestamp>",
+    )
+    ap.add_argument(
+        "--map-style",
+        type=str,
+        default="osm",
+        choices=["osm", "satellite"],
+        help="Подложка карты для HTML: osm или satellite",
+    )
     ap.add_argument("--conf", type=float, default=0.5, help="Порог confidence")
     ap.add_argument("--class-id", type=int, default=0, help="ID класса человека в модели")
     ap.add_argument("--min-step-m", type=float, default=0.35, help="Упрощение траектории")
@@ -403,13 +436,13 @@ def main() -> None:
     ap.add_argument(
         "--screenshots-dir",
         type=Path,
-        default=Path("map_output/detection_screenshots"),
+        default=default_shots_dir,
         help="Папка для скриншотов детекций",
     )
     ap.add_argument(
         "--out-video",
         type=Path,
-        default=Path("map_output/detections_annotated.mp4"),
+        default=default_out_video,
         help="Выходное видео с боксами трекера",
     )
     ap.add_argument(
@@ -420,7 +453,7 @@ def main() -> None:
     ap.add_argument(
         "--out-png",
         type=Path,
-        default=Path("map_output/detections_map.png"),
+        default=default_out_png,
         help="Выходной PNG карты с точками детекций",
     )
     ap.add_argument(
@@ -447,7 +480,7 @@ def main() -> None:
     ap.add_argument(
         "--normalized-video",
         type=Path,
-        default=Path("map_output/normalized_1080p_10fps.mp4"),
+        default=default_norm_video,
         help="Куда сохранить нормализованное видео (если включен --normalize-1080p-10fps)",
     )
     args = ap.parse_args()
@@ -455,6 +488,24 @@ def main() -> None:
     video_path, srt_path = resolve_video_and_srt(args.video, args.srt)
     if not args.model.is_file():
         raise SystemExit(f"Модель не найдена: {args.model}")
+
+    if args.out_dir is None:
+        run_stamp = time.strftime("%Y%m%d_%H%M%S")
+        run_dir = Path("map_output") / f"{video_path.stem}_{run_stamp}"
+    else:
+        run_dir = args.out_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.out_html == default_out_html:
+        args.out_html = run_dir / "detections_map.html"
+    if args.out_video == default_out_video:
+        args.out_video = run_dir / "detections_annotated.mp4"
+    if args.out_png == default_out_png:
+        args.out_png = run_dir / "detections_map.png"
+    if args.screenshots_dir == default_shots_dir:
+        args.screenshots_dir = run_dir / "detection_screenshots"
+    if args.normalized_video == default_norm_video:
+        args.normalized_video = run_dir / "normalized_1080p_10fps.mp4"
 
     try:
         import cv2
@@ -645,11 +696,11 @@ def main() -> None:
 
     args.out_html.parent.mkdir(parents=True, exist_ok=True)
     title = f"Траектория + детекции ({video_for_infer.name}, conf>={args.conf})"
-    html = build_map_html(track, detections, title)
+    html = build_map_html(track, detections, title, map_style=args.map_style)
     args.out_html.write_text(html, encoding="utf-8")
     if not args.no_png:
         try:
-            save_map_png(track, detections, args.out_png)
+            save_map_png(track, detections, args.out_png, map_style=args.map_style)
         except Exception as e:
             print(f"PNG карты не сохранен ({type(e).__name__}: {e})")
 
