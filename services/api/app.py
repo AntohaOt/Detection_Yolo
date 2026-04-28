@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pika
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 
@@ -17,10 +18,13 @@ RABBITMQ_USER = os.getenv("RABBITMQ_USER", "guest")
 RABBITMQ_PASS = os.getenv("RABBITMQ_PASS", "guest")
 QUEUE_NAME = os.getenv("QUEUE_NAME", "video_jobs")
 JOB_DIR = Path(os.getenv("JOB_DIR", "jobs")).resolve()
+ARTIFACTS_DIR = Path(os.getenv("ARTIFACTS_DIR", "map_output")).resolve()
 
 JOB_DIR.mkdir(parents=True, exist_ok=True)
+ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Drone CV Job API", version="0.1.0")
+app.mount("/artifacts", StaticFiles(directory=str(ARTIFACTS_DIR)), name="artifacts")
 
 
 class CreateJobRequest(BaseModel):
@@ -58,6 +62,18 @@ def _status_counts() -> dict[str, int]:
     return counts
 
 
+def _safe_rel_artifact(path_str: str) -> str | None:
+    p = Path(path_str)
+    try:
+        rel = p.relative_to(ARTIFACTS_DIR)
+    except ValueError:
+        rel = p
+    rel_posix = rel.as_posix().lstrip("/")
+    if rel_posix.startswith(".."):
+        return None
+    return rel_posix
+
+
 @app.get("/health")
 def health() -> dict:
     return {"ok": True, "service": "api"}
@@ -79,6 +95,18 @@ def queue_status() -> dict:
         "consumers": q.method.consumer_count,
         "job_status_counts": _status_counts(),
     }
+
+
+@app.get("/jobs")
+def list_jobs(limit: int = Query(default=50, ge=1, le=500)) -> dict:
+    items = sorted(JOB_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out: list[dict] = []
+    for jf in items[:limit]:
+        try:
+            out.append(json.loads(jf.read_text(encoding="utf-8")))
+        except Exception:
+            out.append({"job_id": jf.stem, "status": "corrupted"})
+    return {"count": len(out), "items": out}
 
 
 @app.post("/jobs")
@@ -123,3 +151,22 @@ def get_job(job_id: str) -> dict:
     if not jf.exists():
         raise HTTPException(status_code=404, detail="job not found")
     return json.loads(jf.read_text(encoding="utf-8"))
+
+
+@app.get("/jobs/{job_id}/artifacts")
+def get_job_artifacts(job_id: str) -> dict:
+    jf = _job_file(job_id)
+    if not jf.exists():
+        raise HTTPException(status_code=404, detail="job not found")
+    payload = json.loads(jf.read_text(encoding="utf-8"))
+    outputs = payload.get("outputs", {}) if isinstance(payload, dict) else {}
+    if not isinstance(outputs, dict):
+        outputs = {}
+    links: dict[str, str] = {}
+    for key, value in outputs.items():
+        if not isinstance(value, str):
+            continue
+        rel = _safe_rel_artifact(value)
+        if rel:
+            links[key] = f"/artifacts/{rel}"
+    return {"job_id": job_id, "status": payload.get("status"), "links": links}

@@ -185,10 +185,10 @@ def save_map_png(
 
 
 def merge_fragmented_tracks(
-    detections: list[dict[str, float | int | str]],
+    detections: list[dict[str, float | int | str | object]],
     max_gap_sec: float,
     max_dist_m: float,
-) -> list[dict[str, float | int | str]]:
+) -> list[dict[str, float | int | str | object]]:
     """
     Склеивает фрагменты одного и того же человека, если:
     - следующий трек начинается вскоре после окончания предыдущего;
@@ -198,7 +198,7 @@ def merge_fragmented_tracks(
         return []
 
     ordered = sorted(detections, key=lambda d: float(d["t_start"]))
-    merged: list[dict[str, float | int | str]] = []
+    merged: list[dict[str, float | int | str | object]] = []
     next_id = 1
 
     for d in ordered:
@@ -209,6 +209,7 @@ def merge_fragmented_tracks(
         conf = float(d["conf"])
         hits = int(d["hits"])
         shot = str(d.get("shot", ""))
+        best_frame_img = d.get("best_frame_img")
 
         best_idx = None
         best_dist = 1e18
@@ -232,6 +233,7 @@ def merge_fragmented_tracks(
                     "conf": conf,
                     "hits": hits,
                     "shot": shot,
+                    "best_frame_img": best_frame_img,
                 }
             )
             next_id += 1
@@ -246,6 +248,86 @@ def merge_fragmented_tracks(
                 m["conf"] = conf
                 if shot:
                     m["shot"] = shot
+                if best_frame_img is not None:
+                    m["best_frame_img"] = best_frame_img
+            m["hits"] = total_hits
+
+    return merged
+
+
+def merge_by_location_reid(
+    detections: list[dict[str, float | int | str | object]],
+    max_dist_m: float,
+    overlap_guard_sec: float = 0.3,
+) -> list[dict[str, float | int | str | object]]:
+    """
+    Дополнительная "ре-идентификация" по геозоне:
+    если два события близки по координате, считаем это тем же человеком
+    даже при большой паузе (например дрон улетел и вернулся).
+    При этом не склеиваем события, которые заметно перекрываются по времени,
+    чтобы не склеивать двух разных людей, стоящих рядом одновременно.
+    """
+    if not detections:
+        return []
+
+    ordered = sorted(detections, key=lambda d: float(d["t_start"]))
+    merged: list[dict[str, float | int | str | object]] = []
+    next_id = 1
+
+    for d in ordered:
+        lat = float(d["lat"])
+        lon = float(d["lon"])
+        t_start = float(d["t_start"])
+        t_end = float(d["t_end"])
+        conf = float(d["conf"])
+        hits = int(d["hits"])
+        shot = str(d.get("shot", ""))
+        best_frame_img = d.get("best_frame_img")
+
+        best_idx = None
+        best_dist = 1e18
+        for i, m in enumerate(merged):
+            m_start = float(m["t_start"])
+            m_end = float(m["t_end"])
+            # Защита от склейки одновременных наблюдений рядом.
+            overlap = min(m_end, t_end) - max(m_start, t_start)
+            if overlap > overlap_guard_sec:
+                continue
+
+            dist = haversine_m(float(m["lat"]), float(m["lon"]), lat, lon)
+            if dist <= max_dist_m and dist < best_dist:
+                best_idx = i
+                best_dist = dist
+
+        if best_idx is None:
+            merged.append(
+                {
+                    "id": next_id,
+                    "lat": lat,
+                    "lon": lon,
+                    "t_start": t_start,
+                    "t_end": t_end,
+                    "conf": conf,
+                    "hits": hits,
+                    "shot": shot,
+                    "best_frame_img": best_frame_img,
+                }
+            )
+            next_id += 1
+        else:
+            m = merged[best_idx]
+            old_hits = int(m["hits"])
+            total_hits = old_hits + hits
+            m["lat"] = (float(m["lat"]) * old_hits + lat * hits) / max(total_hits, 1)
+            m["lon"] = (float(m["lon"]) * old_hits + lon * hits) / max(total_hits, 1)
+            m["t_start"] = min(float(m["t_start"]), t_start)
+            m["t_end"] = max(float(m["t_end"]), t_end)
+            if conf > float(m["conf"]):
+                m["conf"] = conf
+                if shot:
+                    m["shot"] = shot
+                if best_frame_img is not None:
+                    m["best_frame_img"] = best_frame_img
             m["hits"] = total_hits
 
     return merged
@@ -417,6 +499,12 @@ def main() -> None:
         help="Минимум кадров в треке, чтобы считать человека валидным (уменьшает шум/дубли)",
     )
     ap.add_argument(
+        "--min-track-sec",
+        type=float,
+        default=0.8,
+        help="Минимальная длительность трека (сек), чтобы отсечь короткие ложные срабатывания",
+    )
+    ap.add_argument(
         "--merge-gap-sec",
         type=float,
         default=2.0,
@@ -427,6 +515,17 @@ def main() -> None:
         type=float,
         default=12.0,
         help="Склейка ID: макс. дистанция между фрагментами одного человека (м)",
+    )
+    ap.add_argument(
+        "--reid-location-dist-m",
+        type=float,
+        default=14.0,
+        help="Доп. ре-идентификация по геозоне (м), чтобы не дублировать того же человека при возврате дрона",
+    )
+    ap.add_argument(
+        "--no-location-reid",
+        action="store_true",
+        help="Отключить дополнительную склейку по геозоне",
     )
     ap.add_argument(
         "--no-screenshots",
@@ -516,6 +615,33 @@ def main() -> None:
             "Нужны пакеты ultralytics, opencv-python и torch. "
             "Установите в активном окружении: pip install ultralytics opencv-python torch"
         ) from e
+
+    def draw_person_boxes(frame, boxes) -> object:
+        out = frame.copy()
+        if boxes is None or len(boxes) == 0:
+            return out
+        color = (0, 0, 255)  # BGR, red
+        confs = boxes.conf.tolist() if boxes.conf is not None else [0.0] * len(boxes)
+        for idx, xyxy in enumerate(boxes.xyxy.tolist()):
+            x1, y1, x2, y2 = [int(v) for v in xyxy]
+            label = f"human {float(confs[idx]):.2f}"
+            cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            by1 = max(0, y1 - th - 8)
+            by2 = max(0, y1)
+            bx2 = x1 + tw + 8
+            cv2.rectangle(out, (x1, by1), (bx2, by2), color, -1)
+            cv2.putText(
+                out,
+                label,
+                (x1 + 4, by2 - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+        return out
 
     if args.normalize_1080p and args.normalize_1080p_10fps:
         raise SystemExit("Выберите только один режим: --normalize-1080p ИЛИ --normalize-1080p-10fps")
@@ -612,8 +738,9 @@ def main() -> None:
                 print(f"Прогресс: {pct:.1f}% (кадр {i}/{denom}), ETA {eta_txt}")
             else:
                 print(f"Прогресс: кадр {i}")
+        base_frame = r.orig_img if r.orig_img is not None else r.plot(labels=False)
+        frame_plot = draw_person_boxes(base_frame, r.boxes)
         if not args.no_video:
-            frame_plot = r.plot()
             if video_writer is None:
                 h, w = frame_plot.shape[:2]
                 args.out_video.parent.mkdir(parents=True, exist_ok=True)
@@ -660,9 +787,9 @@ def main() -> None:
             if save_screenshots:
                 # Запоминаем ЛУЧШИЙ полный кадр трека (с отрисованными боксами), пишем на диск один раз в конце.
                 if ev["best_frame_img"] is None or conf >= float(ev["conf"]):
-                    ev["best_frame_img"] = frame_plot if not args.no_video else r.plot()
+                    ev["best_frame_img"] = frame_plot
 
-    detections: list[dict[str, float | int | str]] = []
+    detections: list[dict[str, float | int | str | object]] = []
     if save_screenshots:
         args.screenshots_dir.mkdir(parents=True, exist_ok=True)
     for k in sorted(tracks.keys()):
@@ -670,12 +797,9 @@ def main() -> None:
         hits = int(ev["hits"])
         if hits < args.min_track_hits:
             continue
-        shot_name = ""
-        if save_screenshots and ev.get("best_frame_img") is not None:
-            shot_path = args.screenshots_dir / f"person_{int(ev['id']):04d}.jpg"
-            if cv2.imwrite(str(shot_path), ev["best_frame_img"]):  # type: ignore[arg-type]
-                shot_name = shot_path.name
-                screenshot_paths.add(str(shot_path))
+        duration_sec = max(0.0, float(ev["t_end"]) - float(ev["t_start"]))
+        if duration_sec < args.min_track_sec:
+            continue
         detections.append(
             {
                 "id": int(ev["id"]),
@@ -685,7 +809,8 @@ def main() -> None:
                 "t_end": float(ev["t_end"]),
                 "conf": float(ev["conf"]),
                 "hits": hits,
-                "shot": shot_name,
+                "shot": "",
+                "best_frame_img": ev.get("best_frame_img"),
             }
         )
     detections = merge_fragmented_tracks(
@@ -693,6 +818,32 @@ def main() -> None:
         max_gap_sec=args.merge_gap_sec,
         max_dist_m=args.merge_dist_m,
     )
+    if not args.no_location_reid and args.reid_location_dist_m > 0:
+        detections = merge_by_location_reid(
+            detections,
+            max_dist_m=args.reid_location_dist_m,
+        )
+
+    # Финальная перенумерация: пользователь видит только последовательные ID 1..N.
+    detections = sorted(detections, key=lambda d: float(d["t_start"]))
+    for idx, d in enumerate(detections, start=1):
+        d["id"] = idx
+
+    if save_screenshots:
+        for d in detections:
+            d["shot"] = ""
+            frame_img = d.get("best_frame_img")
+            if frame_img is None:
+                continue
+            shot_path = args.screenshots_dir / f"person_{int(d['id']):04d}.jpg"
+            if cv2.imwrite(str(shot_path), frame_img):  # type: ignore[arg-type]
+                d["shot"] = shot_path.name
+                screenshot_paths.add(str(shot_path))
+        for d in detections:
+            d.pop("best_frame_img", None)
+    else:
+        for d in detections:
+            d.pop("best_frame_img", None)
 
     args.out_html.parent.mkdir(parents=True, exist_ok=True)
     title = f"Траектория + детекции ({video_for_infer.name}, conf>={args.conf})"
